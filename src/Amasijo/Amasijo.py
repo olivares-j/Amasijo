@@ -1,5 +1,6 @@
 import sys
 import os
+import json
 import numpy  as np
 import pandas as pd
 import string
@@ -14,6 +15,7 @@ from extinction import ccm89
 
 from .functions import AngularSeparation,covariance_parallax,covariance_proper_motion
 from .binaries import generate_mass_ratios, combine_photometry
+from kalkayotl import Gaia
 
 from pygaia.errors.astrometric import parallax_uncertainty,position_uncertainty,proper_motion_uncertainty
 from pygaia.errors.photometric import magnitude_uncertainty
@@ -24,6 +26,20 @@ from pygaia.astrometry.coordinates import CoordinateTransformation
 from pygaia.astrometry.coordinates import Transformations 
 
 ###############################################################################
+#------------ Gaia photometric zero-point uncertainties [mmag] ------------------
+# They are added in quadrature to the per-star G, BP and RP uncertainties.
+# DR3 (=EDR3): Riello et al. 2021, A&A 649, A3 (Table 3, VEGAMAG zero points).
+# DR4 and DR5: no published calibration yet; the DR3 values are used as
+# placeholders. Override them with the photometric_zero_point_uncertainty
+# argument once the release documentation provides them.
+PHOTOMETRIC_ZERO_POINT_UNCERTAINTY = {
+	"dr3":{"G":2.7553202,"BP":2.7901700,"RP":3.7793818},
+	"dr4":{"G":2.7553202,"BP":2.7901700,"RP":3.7793818},
+	"dr5":{"G":2.7553202,"BP":2.7901700,"RP":3.7793818},
+	}
+PLACEHOLDER_ZERO_POINT_RELEASES = ["dr4","dr5"]
+#--------------------------------------------------------------------------------
+
 class Amasijo(object):
 	"""This class intends to construct synthetic clusters with simple 
 		phase-space distributions and photometry from stellar models"""
@@ -49,7 +65,34 @@ class Amasijo(object):
 					additional_columns={"ruwe":1.0},
 					reference_system="Galactic",
 					release="dr3",
+					photometric_zero_point_uncertainty=None,
+					release_recipes=False,
+					release_args=None,
+					rv_mode="gaia_source",
+					dr4_parallax_bias=-0.046,
+					uncertainty_underestimation=None,
+					dr4_passband_shift=False,
 					seed=1234):
+		'''
+		Gaia release systematics (release_recipes=True):
+			Amasijo injects in the synthetic data the effects that Kalkayotl's
+			load_data(release=...) removes, using the same functions (kalkayotl.Gaia):
+			- dr3: Lindegren+2021 parallax zero point, Cantat-Gaudin & Brandt 2021
+			  bright-star spin, Katz+2023 and Blomme+2023 RV offsets, and RV errors
+			  reported as sigma/f (Babusiaux+2023).
+			- dr4: constant parallax bias (dr4_parallax_bias, written to the
+			  tentative_parallax_bias column) and hot-star RVs removed
+			  (rv_mode="gaia_source"; rv_mode="all_source_rvs" not implemented yet).
+			- both: a hidden common parallax offset ~ N(0,sigma_Z) and correlated
+			  systematics drawn from the release covariance (corr_func).
+			release_args: overrides of kalkayotl.Gaia.DEFAULT_ARGS (corr_func, sigma_Z,
+			pm_cov_scale, pm_correction, rv_corrections).
+			uncertainty_underestimation: {"parallax":eta,"pm":eta}; the noise is drawn
+			with eta*sigma while sigma is reported (default 1.0).
+			dr4_passband_shift: report G and BP on the DR4 archive (v3.4) passband scale,
+			i.e. G - 0.0036 and BP - 0.0060 (Gaia Collaboration 2026, Eq. 2).
+			With release_recipes=False (default) no systematics are injected (legacy).
+		'''
 
 		assert radial_velocity["family"] in ["Gaia","Uniform"],"Error: only Gaia or Uniform in radial_velocity family!"
 
@@ -57,9 +100,51 @@ class Amasijo(object):
 		np.random.seed(seed=seed)
 		self.random_state = np.random.RandomState(seed=seed)
 		self.seed = seed
+		self.rng = np.random.default_rng(seed)
 		self.radial_velocity = radial_velocity
 		self.release = release
+		#-----------------------------------------------------
+
+		#------------ Gaia release systematics ----------------
+		self.release_recipes = release_recipes
+		self.recipe_release  = release if release in ["dr3","dr4"] else "dr4"
+		if release_recipes and release not in ["dr3","dr4"]:
+			print("WARNING: no recipes for {0}; using the dr4 ones.".format(release))
+		assert rv_mode in ["gaia_source","all_source_rvs"],\
+		"Error: rv_mode must be gaia_source or all_source_rvs"
+		if release_recipes and rv_mode == "all_source_rvs":
+			raise NotImplementedError("rv_mode='all_source_rvs' needs a hot-star RV error model (pending).")
+		self.rv_mode = rv_mode
+		self.dr4_parallax_bias = dr4_parallax_bias
+		self.dr4_passband_shift = dr4_passband_shift
+		eta = {"parallax":1.0,"pm":1.0}
+		if uncertainty_underestimation is not None:
+			assert set(uncertainty_underestimation.keys()).issubset(set(eta.keys())),\
+			"Error: uncertainty_underestimation keys must be parallax and/or pm"
+			eta.update(uncertainty_underestimation)
+		self.uncertainty_underestimation = eta
+		self.release_args = Gaia.resolve_args(self.recipe_release,release_args)
+		self.injected = {}
 		self.reference_system = reference_system
+		#-----------------------------------------------------
+
+		#------------ Photometric zero-point uncertainties -----------------------
+		assert release in PHOTOMETRIC_ZERO_POINT_UNCERTAINTY,\
+		"Error: release must be one of {0}".format(list(PHOTOMETRIC_ZERO_POINT_UNCERTAINTY.keys()))
+		zp = PHOTOMETRIC_ZERO_POINT_UNCERTAINTY[release].copy()
+		if photometric_zero_point_uncertainty is not None:
+			assert isinstance(photometric_zero_point_uncertainty,dict),\
+			"Error: photometric_zero_point_uncertainty must be a dictionary with keys G, BP and/or RP [mmag]"
+			assert set(photometric_zero_point_uncertainty.keys()).issubset(set(["G","BP","RP"])),\
+			"Error: the keys of photometric_zero_point_uncertainty must be G, BP and/or RP"
+			zp.update(photometric_zero_point_uncertainty)
+		elif release in PLACEHOLDER_ZERO_POINT_RELEASES:
+			print("WARNING: no published photometric zero-point uncertainties for {0}. ".format(release)+
+				"Using the DR3 values as placeholders. "+
+				"Set them with the photometric_zero_point_uncertainty argument.")
+		self.photometric_zero_point_uncertainty = zp
+		print("Photometric zero-point uncertainties [mmag]: G={0:.4f}, BP={1:.4f}, RP={2:.4f}".format(
+			zp["G"],zp["BP"],zp["RP"]))
 		#-----------------------------------------------------
 
 		#------------------- Validate input arguments -------------------------------------------------
@@ -1134,7 +1219,7 @@ class Amasijo(object):
 	#======================================================================================
 
 	def _generate_observed_values(self,true,
-				angular_correlations="Lindegren+2020",
+				angular_correlations="release",
 				soil_mag_uncertainty=1.0,
 				g_mag_shift_for_uncertainty=None,
 				impute_radial_velocity=False,
@@ -1153,7 +1238,11 @@ class Amasijo(object):
 
 		N = len(true)
 
-		rng = np.random.default_rng()
+		rng = self.rng
+		recipes = self.release_recipes
+		rel     = self.recipe_release
+		rargs   = self.release_args
+		injected = {"release":self.release,"release_recipes":recipes}
 
 		#---- Astrometric and photometric values ------
 		true_as = true.loc[:,self.labels_true_as].copy()
@@ -1172,7 +1261,7 @@ class Amasijo(object):
 		# GRVS = G - 0.0386 - 0.9457*(BP-RP) + 0.1149*(BP-RP)**2 - 0.0022 (BP-RP)**3
 		true_grvs["GRVS_mag"] = true_grvs.apply(lambda x: 
 			x["G_mag"] - 0.0386 - 0.9457*(x["BP_mag"]-x["RP_mag"]) + 
-			0.1149*((x["BP_mag"]-x["RP_mag"])**2) - 0.0022+((x["BP_mag"]-x["RP_mag"])**3),
+			0.1149*((x["BP_mag"]-x["RP_mag"])**2) - 0.0022*((x["BP_mag"]-x["RP_mag"])**3),
 			axis=1)
 		#--------------------------------------------------------------------------------------
 
@@ -1186,6 +1275,24 @@ class Amasijo(object):
 		teff_unc = np.full(N,fill_value=spectroscopic_uncertainty["teff"])
 		logg_unc = np.full(N,fill_value=spectroscopic_uncertainty["logg"])
 		#--------------------------------------------------
+
+		#------- Observed spectroscopy (also used as rv_template_teff) ------
+		obs_sp = np.empty((N,2))
+		for i,mu in enumerate(true_sp.to_numpy()):
+			obs_sp[i] = rng.multivariate_normal(
+					mean=mu,cov=np.diag([teff_unc[i]**2,logg_unc[i]**2]),
+					tol=1e-8,method="cholesky",size=1)
+		rv_template_teff = obs_sp[:,0].copy()
+		grvs_mag = true_grvs["GRVS_mag"].to_numpy().copy()
+		#--------------------------------------------------------------------
+
+		#------- Ecliptic latitude ---------------------------------------------
+		ICRS2ECL = CoordinateTransformation(Transformations.ICRS2ECL)
+		_,ecl_lat = ICRS2ECL.transform_sky_coordinates(
+						np.deg2rad(true_as["ra_true"].to_numpy()),
+						np.deg2rad(true_as["dec_true"].to_numpy()))
+		ecl_lat = np.rad2deg(ecl_lat)
+		#------------------------------------------------------------------------
 		
 		#-------------------- Gaia -------------------------------------------------------------
 		ra_unc,dec_unc = position_uncertainty(shifted_G_mag_as,
@@ -1207,10 +1314,21 @@ class Amasijo(object):
 			rvl_unc = np.random.uniform(
 				low=self.radial_velocity["limits"][0],
 				high=self.radial_velocity["limits"][1],
-				size=len(shifted_G_mag_sp))
+				size=N)
 		else:
 			sys.exit("Error: The radial velocity family '{0}' is not implemented".format(
 				self.radial_velocity["family"]))
+
+		rvl_unc = np.array(rvl_unc,dtype=float)
+		gaia_rv = self.radial_velocity["family"] == "Gaia"
+
+		#------- DR4 hot stars: absent from gaia_source (Blomme+2026 Sect. 4.5) -------
+		if recipes and rel == "dr4" and gaia_rv:
+			hot,_ = Gaia.dr4_hot_star_flag(grvs_mag,rv_template_teff)
+			injected["n_rv_hot_removed"] = int(np.sum(hot & np.isfinite(rvl_unc)))
+			rvl_unc[hot] = np.nan
+			print("DR4 hot-star RVs removed (gaia_source): {0}".format(injected["n_rv_hot_removed"]))
+		#-------------------------------------------------------------------------------
 		
 		g_unc  = np.full(N,fill_value=soil_mag_uncertainty)
 		bp_unc = np.full(N,fill_value=soil_mag_uncertainty)
@@ -1231,17 +1349,17 @@ class Amasijo(object):
 		g_unc[idx_g]   = np.sqrt(magnitude_uncertainty(band="g",
 							maglist=true_ph["G_mag"][idx_g],
 							release=self.release)**2 + # In mmag
-							+ 2.7553202**2)
+							self.photometric_zero_point_uncertainty["G"]**2)
 
 		bp_unc[idx_bp]  = np.sqrt(magnitude_uncertainty(band="bp",
 							maglist=true_ph["BP_mag"][idx_bp],
 							release=self.release)**2 + # In mmag
-							+ 2.7901700**2)
+							self.photometric_zero_point_uncertainty["BP"]**2)
 
 		rp_unc[idx_rp]  = np.sqrt(magnitude_uncertainty(band="rp",
 							maglist=true_ph["RP_mag"][idx_rp], 
 							release=self.release)**2 + # In mmag
-							+ 3.7793818**2)
+							self.photometric_zero_point_uncertainty["RP"]**2)
 
 		del true_grvs
 		#---------------------------------------------------------------------------------------------
@@ -1300,24 +1418,41 @@ class Amasijo(object):
 		unc_as[:,1] /= 3.6e6 # mas to degrees
 		#-------------------------------------------
 
+		#------- Noise scale: true scatter = eta * reported uncertainty ------
+		unc_draw = unc_as.copy()
+		if recipes:
+			eta = self.uncertainty_underestimation
+			unc_draw[:,2] *= eta["parallax"]
+			unc_draw[:,3] *= eta["pm"]
+			unc_draw[:,4] *= eta["pm"]
+			injected["uncertainty_underestimation"] = dict(eta)
+		#----------------------------------------------------------------------
+
+		if angular_correlations == "release":
+			# Release default with recipes; the previous default otherwise (legacy).
+			angular_correlations = rargs["corr_func"] if recipes else "Lindegren+2020"
+
 		if angular_correlations is not None:
 			print("Using {} angular correlation function".format(
 				angular_correlations))
 			#-------------- Allocate matrix --------------
-			cov_as = np.zeros((6*N,6*N),dtype=np.float32)
+			cov_as = np.zeros((6*N,6*N))
 
 			#------ Angular separations ------------------
 			theta = AngularSeparation(
 				true_as[self.labels_true_as[:2]].to_numpy())
 			#---------------------------------------------
 
-			#-- Parallax angular correlations --------
-			corr_plx = covariance_parallax(theta,
-							case=angular_correlations)
-
-			#-- Proper motions angular correlations --
-			corr_ppm = covariance_proper_motion(theta,
-							case=angular_correlations)
+			#-- Parallax and proper-motion angular correlations ----------
+			# The common offset (sigma_Z) is drawn explicitly below, so it is
+			# excluded here to record its value.
+			cov_args = dict(rargs,corr_func=angular_correlations,sigma_Z=0.0)
+			df_cov = pd.DataFrame({"phot_g_mean_mag":true_ph["G_mag"].to_numpy(),
+								   "ecl_lat":ecl_lat})
+			corr_plx,corr_ppm = Gaia.covariances(theta,df_cov,cov_args,6)
+			if not (recipes and angular_correlations == "Lindegren+2026"):
+				corr_ppm = Gaia.CovariancePM(theta,angular_correlations)
+			#--------------------------------------------------------------
 
 			#----- Fill parallax part ---------------
 			idx = np.arange(2,6*N,step=6)
@@ -1337,7 +1472,7 @@ class Amasijo(object):
 			del theta,corr_plx,corr_ppm
 
 			# Add variances to angular correlations
-			cov_as += np.diag(unc_as.flatten()**2)
+			cov_as += np.diag(unc_draw.flatten()**2)
 		
 			#------- Observed values ---------------------
 			obs_as = rng.multivariate_normal(
@@ -1353,9 +1488,61 @@ class Amasijo(object):
 			obs_as = np.empty((N,6))
 			for i,mu in true_as.iterrows():
 				obs_as[i] = rng.multivariate_normal(
-						mean=mu,cov=np.diag(unc_as[i]**2),
+						mean=mu,cov=np.diag(unc_draw[i]**2),
 						tol=1e-8,method="cholesky",size=1)
 			#-----------------------------------------------
+
+		#=============== Gaia release systematics ==========================
+		extra_cols = {"ecl_lat":ecl_lat,"grvs_mag":grvs_mag,"rv_template_teff":rv_template_teff}
+		if recipes:
+			g_true = true_ph["G_mag"].to_numpy()
+
+			#------------- Parallax bias + hidden common offset -----------
+			if rel == "dr3":
+				bp_rp = (true_ph["BP_mag"] - true_ph["RP_mag"]).to_numpy()
+				nu_eff = 1.76 - (1.61/np.pi)*np.arctan(0.531*bp_rp) # Lindegren+2021 Eq. (1)
+				df_zp = pd.DataFrame({"phot_g_mean_mag":g_true,
+						"nu_eff_used_in_astrometry":nu_eff,
+						"pseudocolour":np.full(N,np.nan),
+						"ecl_lat":ecl_lat,
+						"astrometric_params_solved":np.full(N,31)})
+				bias = Gaia.dr3_parallax_zero_point(df_zp)
+				extra_cols["nu_eff_used_in_astrometry"] = nu_eff
+				extra_cols["pseudocolour"] = np.full(N,np.nan)
+				extra_cols["astrometric_params_solved"] = np.full(N,31)
+			else:
+				bias = np.full(N,self.dr4_parallax_bias)
+				extra_cols["tentative_parallax_bias"] = bias
+			common = rng.normal(0.0,rargs["sigma_Z"]) if rargs["sigma_Z"] > 0.0 else 0.0
+			obs_as[:,2] += bias + common
+			injected["parallax_bias_median_mas"] = float(np.median(bias))
+			injected["parallax_common_offset_mas"] = float(common)
+			injected["sigma_Z_mas"] = float(rargs["sigma_Z"])
+			#--------------------------------------------------------------
+
+			#------------- DR3 bright-star proper-motion spin -------------
+			if rel == "dr3" and rargs["pm_correction"]:
+				dpmra,dpmdec = Gaia.cgb21_pm_correction(
+					true_as["ra_true"].to_numpy(),true_as["dec_true"].to_numpy(),g_true)
+				obs_as[:,3] += dpmra
+				obs_as[:,4] += dpmdec
+				injected["n_pm_spin"] = int(np.sum((dpmra != 0) | (dpmdec != 0)))
+			#--------------------------------------------------------------
+
+			#------------- DR3 radial velocities --------------------------
+			if rel == "dr3" and rargs["rv_corrections"] and gaia_rv:
+				katz,use_k = Gaia.katz23_rv_correction(grvs_mag,rv_template_teff)
+				blom,use_b = Gaia.blomme23_rv_correction(grvs_mag,rv_template_teff)
+				obs_as[:,5] += katz + blom
+				factor = Gaia.babusiaux23_rv_error_factor(grvs_mag)
+				unc_as[:,5] = np.where(np.isfinite(rvl_unc),unc_as[:,5]/factor,unc_as[:,5])
+				injected["n_rv_katz23"] = int(np.sum(use_k & np.isfinite(rvl_unc)))
+				injected["n_rv_blomme23"] = int(np.sum(use_b & np.isfinite(rvl_unc)))
+			#--------------------------------------------------------------
+
+			injected["corr_func"] = angular_correlations
+		self.injected = injected
+		#===================================================================
 
 		if impute_radial_velocity:
 			#------ Radial velocity mean and std -------
@@ -1406,6 +1593,11 @@ class Amasijo(object):
 					tol=1e-8,method="cholesky",size=1)
 		#-----------------------------------------------
 
+		if recipes and rel == "dr4" and self.dr4_passband_shift:
+			obs_ph[:,0] -= 0.0036
+			obs_ph[:,1] -= 0.0060
+			injected["passband_shift"] = {"G":-0.0036,"BP":-0.0060}
+
 		#--------- Additional (including Gaia) ------------------
 		obs_bands = np.empty_like(true_bands)
 		unc_bands = np.full(obs_bands.shape,
@@ -1437,11 +1629,7 @@ class Amasijo(object):
 
 		#======= Spectroscopy ====================================================================
 		#----- Gaia ------------------------------------
-		obs_sp = np.empty((N,2))
-		for i,mu in true_sp.iterrows():
-			obs_sp[i] = rng.multivariate_normal(
-					mean=mu,cov=np.diag(unc_sp[i]**2),
-					tol=1e-8,method="cholesky",size=1)
+		# Drawn above (obs_sp), as it also sets rv_template_teff.
 		#-----------------------------------------------
 
 		#--------- Data Frames -------------------------------
@@ -1465,6 +1653,8 @@ class Amasijo(object):
 		#--------------- Additional columns -------------
 		for key,value in self.additional_columns.items():
 			df_obs[key] = value
+		for key,value in extra_cols.items():
+			df_obs[key] = value
 		#------------------------------------------------
 
 		#------- Set index ------------------
@@ -1484,7 +1674,7 @@ class Amasijo(object):
 
 	#================= Generate cluster ==========================
 	def generate_cluster(self,file,n_stars=100,
-						angular_correlations="Lindegren+2020",
+						angular_correlations="release",
 						index_label="source_id",
 						soil_mag_uncertainty=4.0,
 						impute_radial_velocity=False,
@@ -1590,6 +1780,15 @@ class Amasijo(object):
 			df.to_hdf(path_or_buf=file,key="amasijo")
 		else:
 			sys.exit("Unrecognized file type")
+
+		#----------- Record injected systematics ------------------
+		if self.release_recipes:
+			self.injected["release_args"] = self.release_args
+			self.injected["seed"] = self.seed
+			file_json = os.path.splitext(file)[0] + "_systematics.json"
+			with open(file_json,"w") as f:
+				json.dump(self.injected,f,indent=2,default=str)
+		#----------------------------------------------------------
 
 
 	#=========================Plot =====================================================
