@@ -20,7 +20,14 @@ def AngularSeparation(a):
 	return A
 
 #------ The covariance functions now live in kalkayotl.Gaia (kept here for backward compatibility) ----
-from kalkayotl.Gaia import CovariancePM,CovarianceParallax
+try:
+	from kalkayotl.Gaia import CovariancePM,CovarianceParallax
+except ImportError:
+	# Optional dependency (pip install "amasijo[kalkayotl]")
+	def _missing(*args,**kwargs):
+		raise ImportError("The angular covariance functions need Kalkayotl (kalkayotl.Gaia): "+
+			"pip install \"amasijo[kalkayotl]\"")
+	CovariancePM = CovarianceParallax = _missing
 
 def covariance_proper_motion(a,case):
 	return CovariancePM(a,case)

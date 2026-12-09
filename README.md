@@ -12,7 +12,7 @@ Follow the next steps:
 
 3. Install [isochrones](https://github.com/timothydmorton/isochrones)
 
-4. Install [Kalkayotl](https://github.com/olivares-j/Kalkayotl) 2.0
+4. Optional: install [Kalkayotl](https://github.com/olivares-j/Kalkayotl) (branch v2.3) for the Gaia release recipes (`release_recipes=True`) and the angular correlations of the astrometric errors, e.g. `pip install -e ".[kalkayotl]"` from the Amasijo clone, or `pip install -e .` from a Kalkayotl clone. Without it Amasijo generates data with independent astrometric errors.
 
 5. Install [McLuster](https://github.com/ahwkuepper/mcluster)
 

@@ -15,7 +15,23 @@ from extinction import ccm89
 
 from .functions import AngularSeparation,covariance_parallax,covariance_proper_motion
 from .binaries import generate_mass_ratios, combine_photometry
-from kalkayotl import Gaia
+#------ Optional dependency: Kalkayotl (pip install "amasijo[kalkayotl]") -------
+# Amasijo uses kalkayotl.Gaia for the Gaia release recipes (release_recipes=True)
+# and for the angular covariances of the parallax and proper-motion systematics.
+# Without it Amasijo still generates data, with independent (uncorrelated) errors.
+try:
+	from kalkayotl import Gaia
+except ImportError:
+	Gaia = None
+
+KALKAYOTL_MISSING = ("{0} needs Kalkayotl (module kalkayotl.Gaia), which is not installed. "+
+	"Install it with: pip install \"amasijo[kalkayotl]\" "+
+	"(or pip install -e . from a clone of https://github.com/olivares-j/Kalkayotl).")
+
+def _require_gaia(what):
+	if Gaia is None:
+		raise ImportError(KALKAYOTL_MISSING.format(what))
+#--------------------------------------------------------------------------------
 
 from pygaia.errors.astrometric import parallax_uncertainty,position_uncertainty,proper_motion_uncertainty
 from pygaia.errors.photometric import magnitude_uncertainty
@@ -83,6 +99,7 @@ class Amasijo(object):
 			- dr4: constant parallax bias (dr4_parallax_bias, written to the
 			  tentative_parallax_bias column) and hot-star RVs removed
 			  (rv_mode="gaia_source"; rv_mode="all_source_rvs" not implemented yet).
+			  As in DR4 gaia_source, the output then has grvs_mag but no rv_template_teff.
 			- both: a hidden common parallax offset ~ N(0,sigma_Z) and correlated
 			  systematics drawn from the release covariance (corr_func).
 			release_args: overrides of kalkayotl.Gaia.DEFAULT_ARGS (corr_func, sigma_Z,
@@ -123,7 +140,15 @@ class Amasijo(object):
 			"Error: uncertainty_underestimation keys must be parallax and/or pm"
 			eta.update(uncertainty_underestimation)
 		self.uncertainty_underestimation = eta
-		self.release_args = Gaia.resolve_args(self.recipe_release,release_args)
+		if release_recipes:
+			_require_gaia("release_recipes=True")
+		if Gaia is not None:
+			self.release_args = Gaia.resolve_args(self.recipe_release,release_args)
+		else:
+			assert release_args is None, KALKAYOTL_MISSING.format("release_args")
+			self.release_args = {}
+			print("NOTE: Kalkayotl is not installed: no Gaia release recipes and, by default, "+
+				"no angular correlations of the astrometric errors.")
 		self.injected = {}
 		self.reference_system = reference_system
 		#-----------------------------------------------------
@@ -251,75 +276,71 @@ class Amasijo(object):
 				  any(param.index.str.contains("W"))
 		assert has_UVW, "ERROR: The Kalkayotl file does not contains velocities UVW"
 
-		is_mixture = any(param.index.str.contains("weights"))
+		#------- Parameter names: <prefix>name[...], e.g. "6D::loc[A, X]" ---------
+		prefix = param.index[0].split("::")[0]+"::" if "::" in param.index[0] else ""
+		coords = ["X","Y","Z","U","V","W"]
+		names  = param.index.str.replace(prefix,"",regex=False)
+		#--------------------------------------------------------------------------
 
-		is_linear = any(param.index.str.contains("kappa"))
+		is_mixture = any(names.str.startswith("weights["))
+
+		is_linear = any(names.str.startswith("kappa["))
+
+		# The StudentT degrees of freedom are "nu" (joint) or "nu[0]","nu[1]" (linear);
+		# exact match, so that e.g. "kappa_nu" of the age model is not taken for it.
+		is_studentt = any(names.str.fullmatch(r"nu(\[\d+\])?"))
 
 		if is_mixture:
 			print("A mixture model was identified")
-			#===================== GMM and CGMM =======================================
+			#===================== GMM, CGMM and FGMM ================================
+			# Component names are read from the weights: "A","B",... and, in
+			# Kalkayotl's FGMM, "Field" (whose std is the fixed field_scale and whose
+			# correlations are zero). In CGMM and FGMM all components share the
+			# location, which Kalkayotl writes for each component as loc[<c>, <x>].
+			def value(name):
+				key = prefix+name
+				assert key in param.index, "ERROR: parameter {0} not found in {1}".format(key,args["file"])
+				return param.loc[key,statistic]
 
-			#--------- Weights -----------------------------------------------------------
-			wghs = param.loc[param.index.str.contains("weights"),statistic].values
-			#-----------------------------------------------------------------------------
+			wgh = param[names.str.startswith("weights[")]
+			names_components = [n[len(prefix)+len("weights["):-1] for n in wgh.index]
+			wghs = wgh[statistic].to_numpy(dtype=float)
 
-			n_components = len(wghs)
-			names_components = list(string.ascii_uppercase)[:n_components]
+			#-------- Optional selection of components (e.g. drop "Field") -------
+			if "components" in args and args["components"] is not None:
+				keep = list(args["components"])
+				missing = set(keep) - set(names_components)
+				assert len(missing) == 0, "ERROR: components {0} not in the Kalkayotl file {1}".format(
+					sorted(missing),names_components)
+				idx  = [names_components.index(c) for c in keep]
+				wghs = wghs[idx]/np.sum(wghs[idx])
+				names_components = keep
+				print("Components kept: {0} (weights renormalised)".format(keep))
+			#----------------------------------------------------------------------
 
-			#------------- Location ----------------------------------
-			loc = param[param.index.str.contains("loc")]
-
-
-			if loc.shape[0]/n_components == 6:
-				#------------- GMM ------------------------------------
-				family = "GMM"
-				locs = []
-				for c in names_components:
-					selection = loc.index.str.contains(
-								"{0}".format(c),regex=False)
-					locs.append(loc.loc[selection,statistic].values)
-				#---------------------------------------------------------
-			else:
-				#-------------- CGMM -------------------------------------------------
-				family = "CGMM"
-				loc = param.loc[param.index.str.contains("loc"),statistic].values
-				locs = [loc for w in wghs]
-				#---------------------------------------------------------------------
-
-			print("Family type: {0}".format(family))
-
-			#------------- Covariances -----------------------
-			scl = param.fillna(value=1.0)
-
+			locs = []
 			stds = []
 			cors = []
 			covs = []
 			for c in names_components:
-				#---------- Select component parameters --------
-				mask_std = scl.index.str.contains(
-							"std[{0}".format(c),regex=False)
-				mask_cor = scl.index.str.contains(
-							"corr[{0}".format(c),regex=False)
-				#-----------------------------------------------
+				loc = np.array([value("loc[{0}, {1}]".format(c,x)) for x in coords])
+				std = np.array([value("std[{0}, {1}]".format(c,x)) for x in coords])
+				cor = np.array([[value("corr[{0}, {1}, {2}]".format(c,x,y)) for y in coords]
+								for x in coords])
+				cov = np.diag(std).dot(cor.dot(np.diag(std)))
 
-				#------Extract parameters -------------------
-				std = scl.loc[mask_std,statistic].values
-				cor = scl.loc[mask_cor,statistic].values
-				#--------------------------------------------
-
+				locs.append(loc)
 				stds.append(std)
-
-				#---- Construct covariance --------------
-				std = np.diag(std)
-				cor = np.reshape(cor,(6,6))
-				cov = np.dot(std,cor.dot(std))
-				#-----------------------------------------
-
-				#--- Append -------
 				cors.append(cor)
 				covs.append(cov)
-				#------------------
-			#-------------------------------------------------
+
+			same_loc = all(np.allclose(l,locs[0]) for l in locs)
+			family = "CGMM" if same_loc and len(locs) > 1 else "GMM"
+			print("Family type: {0}. Components: {1}. Weights: {2}".format(
+				family,names_components,np.round(wghs,3)))
+			if "Field" in names_components:
+				print("NOTE: the Field component of Kalkayotl's FGMM is included. "+
+					"Use kalkayotl_args['components'] to select components.")
 
 			phasespace_args = {
 			"position+velocity":{
@@ -331,13 +352,13 @@ class Amasijo(object):
 			#========================================================================
 
 		#=================== Student T =================================================
-		elif any(param.index.str.contains("nu")):
+		elif is_studentt:
 			print("A StudentT model was identified")
 			
 			#---- Extract parameters ------------------------------------------------
 			loc  = param.loc[param.index.str.contains("loc"),statistic].values
 			std  = param.loc[param.index.str.contains('std'),statistic].values
-			nu   = param.loc[param.index.str.contains('nu'),statistic].values
+			nu   = param.loc[names.str.fullmatch(r"nu(\[\d+\])?"),statistic].values
 			#-------------------------------------------------------------------------
 
 			param.fillna(value=1.0,inplace=True)
@@ -349,10 +370,15 @@ class Amasijo(object):
 					param.loc[param.index=="6D::kappa[Z]",statistic].values
 					]).flatten()
 
-				if param.index.str.contains("omega"):
+				if any(param.index.str.contains("omega")):
 					omega = param.loc[param.index.str.contains("omega"),statistic].values
+					omega = omega.reshape((2,3))
 				else:
 					omega = np.zeros((2,3))
+
+				# Kalkayotl's linear StudentT has nu[0] (positions) and nu[1] (velocities)
+				nu_pos = nu[0]
+				nu_vel = nu[1] if len(nu) > 1 else nu[0]
 
 				#---------------------- Extract -------------------------------------------
 				corr_pos = param.loc[param.index.str.contains('corr_pos'),statistic].values
@@ -371,12 +397,12 @@ class Amasijo(object):
 				phasespace_args = {
 				"position":{
 						"family":"StudentT",
-						"nu":nu,
+						"nu":nu_pos,
 						"location":loc[:3],
 						"covariance":cov_pos},
 				"velocity":{
 						"family":"StudentT",
-						"nu":nu,
+						"nu":nu_vel,
 						"location":loc[3:],
 						"covariance":cov_vel,
 						"kappa":kappa,
@@ -397,7 +423,7 @@ class Amasijo(object):
 				phasespace_args = {
 				"position+velocity":{
 						"family":"StudentT",
-						"nu":nu,
+						"nu":float(nu[0]),
 						"location":loc,
 						"covariance":cov}
 					}
@@ -512,9 +538,18 @@ class Amasijo(object):
 
 				l = []
 				for n,loc,cov in zip(n_stars_cmp,join_args["location"],join_args["covariance"]):
-					l.append(st.multivariate_normal.rvs(mean=loc,cov=cov,size=n,random_state=self.seed))
+					# Independent draws per component (a fixed seed here gave every component the same normal deviates)
+					l.append(st.multivariate_normal.rvs(mean=loc,cov=cov,size=n,random_state=self.random_state))
 
 				XYZUVW = np.concatenate(l,axis=0)
+
+			elif join_args["family"] == "StudentT":
+				XYZUVW = st.multivariate_t.rvs(
+							loc=join_args["location"],
+							shape=join_args["covariance"],
+							df=join_args["nu"],
+							size=n_stars,
+							random_state=self.random_state)
 
 			else:
 				sys.exit("Specified family currently not supported for 'position+velocity' type")
@@ -536,11 +571,13 @@ class Amasijo(object):
 			#=============================== Positions ========================================================
 			if position_args["family"] == "Gaussian":
 				max_n_stars = int(max_n*n_stars)
+				# Positions and velocities must use different random deviates: with the same
+				# fixed seed for both, they were perfectly correlated (a spurious velocity field).
 				xyz = st.multivariate_normal.rvs(
 											mean=position_args["location"],
 											cov=position_args["covariance"],
 											size=max_n_stars,
-											random_state=self.seed)
+											random_state=self.random_state)
 				if max_mahalanobis_distance == np.inf:
 					idx = np.arange(n_stars)
 				else:
@@ -567,7 +604,8 @@ class Amasijo(object):
 											loc=position_args["location"],
 											shape=position_args["covariance"],
 											df=position_args["nu"],
-											size=n_stars)
+											size=n_stars,
+											random_state=self.random_state)
 
 			elif position_args["family"] == "GMM":
 				assert np.sum(position_args["weights"]) == 1.0,"weights must be a simplex"
@@ -581,7 +619,7 @@ class Amasijo(object):
 
 				l = []
 				for n,loc,scl in zip(n_stars_cmp,position_args["location"],position_args["covariance"]):
-					l.append(st.multivariate_normal.rvs(mean=loc,cov=scl,size=n))
+					l.append(st.multivariate_normal.rvs(mean=loc,cov=scl,size=n,random_state=self.random_state))
 
 				XYZ = np.concatenate(l,axis=0)
 
@@ -591,11 +629,12 @@ class Amasijo(object):
 
 			#=============================== Velocities ========================================
 			if velocity_args["family"] == "Gaussian":
+				max_n_stars = int(max_n*n_stars)
 				uvw = st.multivariate_normal.rvs(
 											mean=velocity_args["location"],
 											cov=velocity_args["covariance"],
 											size=max_n_stars,
-											random_state=self.seed)
+											random_state=self.random_state)
 				if max_mahalanobis_distance == np.inf:
 					idx = np.arange(n_stars)
 				else:
@@ -622,7 +661,8 @@ class Amasijo(object):
 									loc=velocity_args["location"],
 									shape=velocity_args["covariance"],
 									df=velocity_args["nu"],
-									size=n_stars)
+											size=n_stars,
+											random_state=self.random_state)
 
 			elif velocity_args["family"] == "GMM":
 				assert np.sum(velocity_args["weights"]) == 1.0,"weights must be a simplex"
@@ -636,7 +676,7 @@ class Amasijo(object):
 
 				l = []
 				for n,loc,scl in zip(n_stars_cmp,velocity_args["location"],velocity_args["covariance"]):
-					l.append(st.multivariate_normal.rvs(mean=loc,cov=scl,size=n))
+					l.append(st.multivariate_normal.rvs(mean=loc,cov=scl,size=n,random_state=self.random_state))
 
 				UVW = np.concatenate(l,axis=0)
 
@@ -1430,7 +1470,14 @@ class Amasijo(object):
 
 		if angular_correlations == "release":
 			# Release default with recipes; the previous default otherwise (legacy).
-			angular_correlations = rargs["corr_func"] if recipes else "Lindegren+2020"
+			if Gaia is None:
+				# Without Kalkayotl the default falls back to independent errors.
+				angular_correlations = None
+				print("WARNING: Kalkayotl not installed: astrometric errors drawn without angular correlations.")
+			else:
+				angular_correlations = rargs["corr_func"] if recipes else "Lindegren+2020"
+		elif angular_correlations is not None:
+			_require_gaia("angular_correlations='{0}'".format(angular_correlations))
 
 		if angular_correlations is not None:
 			print("Using {} angular correlation function".format(
@@ -1494,6 +1541,9 @@ class Amasijo(object):
 
 		#=============== Gaia release systematics ==========================
 		extra_cols = {"ecl_lat":ecl_lat,"grvs_mag":grvs_mag,"rv_template_teff":rv_template_teff}
+		if rel == "dr4" and self.rv_mode == "gaia_source":
+			# DR4 gaia_source has grvs_mag but not rv_template_teff (only in all_source_rvs)
+			del extra_cols["rv_template_teff"]
 		if recipes:
 			g_true = true_ph["G_mag"].to_numpy()
 

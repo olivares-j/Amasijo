@@ -20,11 +20,14 @@ dependencies = [
     "dill",
     "pygaia",
     "extinction",
-    "kalkayotl>=2.2",   # Gaia release recipes (kalkayotl.Gaia)
 ]
 
 [project.optional-dependencies]
 mist = ["isochrones"]   # MIST isochrones
+# Gaia release recipes and angular covariances (kalkayotl.Gaia). Kalkayotl is not on
+# PyPI: installed from GitHub (branch v2.3; brings PyMC 6, ArviZ 1 and JAX).
+# Users who already have Kalkayotl installed (e.g. pip install -e from a clone) need nothing else.
+kalkayotl = ["kalkayotl @ git+https://github.com/olivares-j/Kalkayotl.git@v2.3"]
 
 [project.urls]
 Homepage = "https://github.com/olivares-j/Amasijo"
